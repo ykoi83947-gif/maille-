@@ -38,7 +38,7 @@ class MailleService : Service() {
         prefs.getInt("code", 1)
     }
 
-    fun nom(c: Int) = contacts[c]?.first ?: "%04X".format(c)
+        fun nom(c: Int) = contacts[c]?.first ?: prefs.getString("c$c", null) ?: "%04X".format(c)
 
     override fun onBind(i: Intent?): IBinder? = null
     override fun onStartCommand(i: Intent?, f: Int, id: Int) = START_STICKY
