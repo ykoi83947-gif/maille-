@@ -43,6 +43,7 @@ class MailleService : Service() {
     private val garde = LinkedHashMap<Int, Pair<ByteArray, Long>>()  // paquets transportés
     private val lignes = ArrayList<Ligne>()                      // historique
     private val file = ArrayDeque<ByteArray>()
+    private val urgent = ArrayDeque<ByteArray>()                // passe en premier
     private var emet = false
     private var depuis = 0L
     private var tours = 0
@@ -193,7 +194,8 @@ class MailleService : Service() {
             else {
                 if (depuis == 0L || top - depuis > 25 * 60_000) ecouter()
                 if (tours % 2 == 0) diffuser(paquet(1, 0, prefs.getString("pseudo", "")!!.toByteArray()))
-                if (tours % 12 == 11 && contacts.isNotEmpty()) { envoyerCle(); vider() }
+                if (tours % 12 == 11 && contacts.isNotEmpty()) vider()
+                if (tours % 60 == 59 && contacts.isNotEmpty()) envoyerCle()
                 tours++
             }
             affichage?.invoke()
@@ -244,7 +246,7 @@ class MailleService : Service() {
             val p = paquet(0, dest, ByteBuffer.allocate(4 + part.size)
                 .putShort(mid.toShort()).put(i.toByte()).put(total.toByte()).put(part).array())
             garder(p)
-            diffuser(p)
+            diffuser(p, true)
         }
         noter("Moi : $message", if (dest == 0) -1 else mid, dest)
         return null
@@ -285,7 +287,7 @@ class MailleService : Service() {
             garde.values.removeAll { it.first[1].toInt() == 0 && u(it.first, 9) == dest &&
                 u(it.first, 7) == source && u(it.first, 11) == mid }
             if (dest == code) lignes.filter { it.mid == mid }.forEach { it.ok = true }
-            else { garder(d); if (sauts > 0) diffuser(relais) }
+            else { garder(d); if (sauts > 0) diffuser(relais, true) }
             change()
             return
         }
@@ -293,7 +295,7 @@ class MailleService : Service() {
         val cle = "$source-$mid"
         if (dest != 0 && cle in livres) return
         garder(d)
-        if (dest != code && sauts > 0) diffuser(relais)
+        if (dest != code && sauts > 0) diffuser(relais, true)
         if (dest == 0 || dest == code) assembler(source, mid, dest, d[14].toInt())
         change()
     }
@@ -322,7 +324,7 @@ class MailleService : Service() {
             garde.values.removeAll { it.first[1].toInt() == 0 && u(it.first, 9) == source && u(it.first, 11) == mid }
             val accuse = paquet(2, source, ByteBuffer.allocate(2).putShort(mid.toShort()).array())
             garder(accuse)
-            diffuser(accuse)
+            diffuser(accuse, true)
         }
     }
 
@@ -333,17 +335,17 @@ class MailleService : Service() {
         override fun onScanFailed(e: Int) = noter("Erreur d'écoute $e")
     }
 
-    private fun diffuser(p: ByteArray) {
-        if (file.any { it.copyOfRange(2, 6).contentEquals(p.copyOfRange(2, 6)) }) return
-        if (p[1].toInt() == 1) file.addFirst(p) else file.addLast(p)
+    private fun diffuser(p: ByteArray, presse: Boolean = false) {
+        if ((urgent + file).any { it.copyOfRange(2, 6).contentEquals(p.copyOfRange(2, 6)) }) return
+        if (presse) urgent.addLast(p) else if (p[1].toInt() == 1) file.addFirst(p) else file.addLast(p)
         suivant()
     }
 
     private fun suivant() {
-        if (emet || file.isEmpty() || adapter?.isEnabled != true) return
+        if (emet || (file.isEmpty() && urgent.isEmpty()) || adapter?.isEnabled != true) return
         val emetteur = adapter.bluetoothLeAdvertiser ?: return
         emet = true
-        val p = file.removeFirst()
+        val p = if (urgent.isEmpty()) file.removeFirst() else urgent.removeFirst()
         val reglages = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setConnectable(false).build()
@@ -356,7 +358,7 @@ class MailleService : Service() {
             if (adapter?.isEnabled == true) emetteur.stopAdvertising(suivi)
             emet = false
             suivant()
-        }, if (p[1].toInt() == 1) 1200L else 2000L)
+        }, 800L)
     }
 
     override fun onDestroy() {
