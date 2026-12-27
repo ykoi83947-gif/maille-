@@ -10,6 +10,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
+import java.security.*
+import java.security.spec.*
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.spec.*
 import kotlin.random.Random
 
 fun couper(s: String, max: Int): String {
@@ -19,7 +24,7 @@ fun couper(s: String, max: Int): String {
 }
 fun court(s: String) = couper(s, 16)
 
-private class Ligne(val texte: String, val mid: Int, var ok: Boolean)
+private class Ligne(val texte: String, val mid: Int, var ok: Boolean, val conv: Int)
 private const val JOUR = 24 * 60 * 60_000L
 
 class MailleService : Service() {
@@ -50,7 +55,72 @@ class MailleService : Service() {
     }
 
     fun nom(c: Int) = contacts[c]?.first ?: prefs.getString("c$c", null) ?: "%04X".format(c)
-    fun texte() = lignes.asReversed().joinToString("\n") { it.texte + if (it.ok) "  ✓" else "" }
+    fun texte(conv: Int) = lignes.filter { it.conv == conv }.asReversed()
+        .joinToString("\n") { it.texte + if (it.ok) "  ✓" else "" }
+
+    // ---- chiffrement : ECDH (P-256) puis AES-GCM ----
+    private val morceaux = HashMap<Int, HashMap<Int, ByteArray>>()
+    private fun b64(o: ByteArray) = Base64.encodeToString(o, Base64.NO_WRAP)
+    private fun de64(t: String) = Base64.decode(t, Base64.NO_WRAP)
+
+    private fun maCle(): Pair<ByteArray, ByteArray> {      // (publique, privée)
+        if (!prefs.contains("pub")) {
+            val k = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+            prefs.edit().putString("pub", b64(k.public.encoded)).putString("priv", b64(k.private.encoded)).apply()
+        }
+        return de64(prefs.getString("pub", "")!!) to de64(prefs.getString("priv", "")!!)
+    }
+
+    private fun secret(c: Int): SecretKeySpec? {
+        val autre = prefs.getString("k$c", null) ?: return null
+        return try {
+            val f = KeyFactory.getInstance("EC")
+            val accord = KeyAgreement.getInstance("ECDH")
+            accord.init(f.generatePrivate(PKCS8EncodedKeySpec(maCle().second)))
+            accord.doPhase(f.generatePublic(X509EncodedKeySpec(de64(autre))), true)
+            SecretKeySpec(MessageDigest.getInstance("SHA-256").digest(accord.generateSecret()), "AES")
+        } catch (e: Exception) { null }
+    }
+
+    // le même code sur les deux écrans = pas d'intrus entre les deux
+    fun securite(c: Int): String? {
+        val autre = prefs.getString("k$c", null) ?: return null
+        val h = MessageDigest.getInstance("SHA-256")
+        listOf(b64(maCle().first), autre).sorted().forEach { h.update(it.toByteArray()) }
+        return h.digest().take(6).joinToString("") { "%02X".format(it) }.chunked(4).joinToString(" ")
+    }
+
+    private fun chiffre(mode: Int, cle: SecretKeySpec, iv: ByteArray, contexte: String, o: ByteArray): ByteArray {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(mode, cle, GCMParameterSpec(128, iv))
+        c.updateAAD(contexte.toByteArray())
+        return c.doFinal(o)
+    }
+
+    private fun envoyerCle() = maCle().first.let { k ->
+        val total = (k.size + 11) / 12
+        for (i in 0 until total) {
+            val part = k.copyOfRange(i * 12, minOf(k.size, (i + 1) * 12))
+            diffuser(paquet(3, 0, byteArrayOf(i.toByte(), total.toByte()) + part))
+        }
+    }
+
+    private fun recevoirCle(source: Int, d: ByteArray) {
+        val parts = morceaux.getOrPut(source) { HashMap() }
+        parts[d[11].toInt()] = d.copyOfRange(13, d.size)
+        val total = d[12].toInt()
+        if ((0 until total).any { it !in parts }) return
+        var k = ByteArray(0)
+        for (i in 0 until total) k += parts[i]!!
+        morceaux.remove(source)
+        val ancienne = prefs.getString("k$source", null)
+        if (ancienne == null) {
+            prefs.edit().putString("k$source", b64(k)).apply()
+            garde.values.map { it.first }.filter { it[1].toInt() == 0 && u(it, 9) == source && u(it, 7) == code }
+                .forEach { assembler(source, u(it, 11), code, it[14].toInt()) }
+            change()
+        } else if (ancienne != b64(k)) noter("⚠ Clé différente reçue pour ${nom(source)} : ignorée.", -1, source)
+    }
 
     override fun onBind(i: Intent?): IBinder? = null
     override fun onStartCommand(i: Intent?, f: Int, id: Int) = START_STICKY
@@ -89,7 +159,7 @@ class MailleService : Service() {
             val h = o.getJSONArray("lignes")
             for (i in 0 until h.length()) {
                 val e = h.getJSONArray(i)
-                lignes.add(Ligne(e.getString(0), e.getInt(1), e.getBoolean(2)))
+                lignes.add(Ligne(e.getString(0), e.getInt(1), e.getBoolean(2), e.optInt(3)))
             }
         } catch (e: Exception) { }   // premier lancement
     }
@@ -101,7 +171,7 @@ class MailleService : Service() {
         val g = JSONArray()
         garde.values.forEach { g.put(JSONArray().put(Base64.encodeToString(it.first, Base64.NO_WRAP)).put(it.second)) }
         val h = JSONArray()
-        lignes.forEach { h.put(JSONArray().put(it.texte).put(it.mid).put(it.ok)) }
+        lignes.forEach { h.put(JSONArray().put(it.texte).put(it.mid).put(it.ok).put(it.conv)) }
         fichier.writeText(JSONObject().put("vus", JSONArray(vus.toList()))
             .put("livres", JSONArray(livres.toList())).put("garde", g).put("lignes", h).toString())
     }
@@ -112,7 +182,7 @@ class MailleService : Service() {
         main.postDelayed(ecrire, 1000)
     }
 
-    private fun noter(t: String, mid: Int = -1) { lignes.add(Ligne(t, mid, false)); change() }
+    private fun noter(t: String, mid: Int = -1, conv: Int = 0) { lignes.add(Ligne(t, mid, false, conv)); change() }
 
     private val surveiller: Runnable = object : Runnable {
         override fun run() {
@@ -123,7 +193,7 @@ class MailleService : Service() {
             else {
                 if (depuis == 0L || top - depuis > 25 * 60_000) ecouter()
                 if (tours % 2 == 0) diffuser(paquet(1, 0, prefs.getString("pseudo", "")!!.toByteArray()))
-                if (tours % 12 == 11 && contacts.isNotEmpty()) vider()
+                if (tours % 12 == 11 && contacts.isNotEmpty()) { envoyerCle(); vider() }
                 tours++
             }
             affichage?.invoke()
@@ -135,7 +205,7 @@ class MailleService : Service() {
         val scanner = adapter.bluetoothLeScanner ?: return
         if (depuis != 0L) scanner.stopScan(recepteur)
         val filtre = ScanFilter.Builder()
-            .setManufacturerData(0xFFFF, byteArrayOf(0x51), byteArrayOf(-1)).build()
+            .setManufacturerData(0xFFFF, byteArrayOf(0x52), byteArrayOf(-1)).build()
         val reglages = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         scanner.startScan(listOf(filtre), reglages, recepteur)
         depuis = SystemClock.elapsedRealtime()
@@ -145,7 +215,7 @@ class MailleService : Service() {
     private fun paquet(type: Int, dest: Int, contenu: ByteArray): ByteArray {
         val id = Random.nextInt()
         vus.add(id)
-        return ByteBuffer.allocate(11 + contenu.size).put(0x51.toByte()).put(type.toByte()).putInt(id)
+        return ByteBuffer.allocate(11 + contenu.size).put(0x52.toByte()).put(type.toByte()).putInt(id)
             .put((if (type == 1) 2 else 3).toByte()).putShort(dest.toShort()).putShort(code.toShort())
             .put(contenu).array()
     }
@@ -158,10 +228,16 @@ class MailleService : Service() {
     // retransmet tout ce qu'on transporte
     private fun vider() = garde.values.forEach { diffuser(it.first.copyOf().also { p -> p[6] = 3 }) }
 
-    fun envoyer(dest: Int, message: String): Boolean {
-        if (adapter?.isEnabled != true) return false
-        val octets = message.toByteArray()
+    // renvoie null si tout va bien, sinon la raison
+    fun envoyer(dest: Int, message: String): String? {
+        if (adapter?.isEnabled != true) return "Active le Bluetooth."
         val mid = Random.nextInt(0x10000)
+        var octets = message.toByteArray()
+        if (dest != 0) {
+            val cle = secret(dest) ?: return "Clé pas encore reçue : attends que ce contact soit ● (environ 30 s)."
+            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+            octets = iv + chiffre(Cipher.ENCRYPT_MODE, cle, iv, "$code-$dest-$mid", octets)
+        }
         val total = (octets.size + 11) / 12
         for (i in 0 until total) {
             val part = octets.copyOfRange(i * 12, minOf(octets.size, (i + 1) * 12))
@@ -170,8 +246,8 @@ class MailleService : Service() {
             garder(p)
             diffuser(p)
         }
-        noter("Moi → ${if (dest == 0) "tous" else nom(dest)} : $message", if (dest == 0) -1 else mid)
-        return true
+        noter("Moi : $message", if (dest == 0) -1 else mid, dest)
+        return null
     }
 
     private fun u(p: ByteArray, i: Int) = ByteBuffer.wrap(p).getShort(i).toInt() and 0xFFFF
@@ -192,11 +268,16 @@ class MailleService : Service() {
             contacts[source] = pseudo to SystemClock.elapsedRealtime()
             prefs.edit().putString("c$source", pseudo).apply()
             if (sauts > 0) diffuser(relais)
-            if (nouveau) vider()
+            if (nouveau) { envoyerCle(); vider() }
             affichage?.invoke()
             return
         }
         if (d.size < 13) return
+        if (type == 3) {
+            if (sauts > 0) diffuser(relais)
+            recevoirCle(source, d)
+            return
+        }
         val mid = u(d, 11)
 
         if (type == 2) {
@@ -213,26 +294,36 @@ class MailleService : Service() {
         if (dest != 0 && cle in livres) return
         garder(d)
         if (dest != code && sauts > 0) diffuser(relais)
-        if ((dest == 0 || dest == code) && cle !in livres) {
-            val parts = garde.values.map { it.first }
-                .filter { it[1].toInt() == 0 && u(it, 9) == source && u(it, 11) == mid }
-                .distinctBy { it[13] }.sortedBy { it[13] }
-            if (parts.size == d[14].toInt()) {
-                var octets = ByteArray(0)
-                parts.forEach { octets += it.copyOfRange(15, it.size) }
-                val message = String(octets)
-                livres.add(cle)
-                noter("${nom(source)} : $message")
-                notifs.notify(numero++, notification("msg", "Message de ${nom(source)}", message))
-                if (dest == code) {
-                    garde.values.removeAll { it.first[1].toInt() == 0 && u(it.first, 9) == source && u(it.first, 11) == mid }
-                    val accuse = paquet(2, source, ByteBuffer.allocate(2).putShort(mid.toShort()).array())
-                    garder(accuse)
-                    diffuser(accuse)
-                }
-            }
-        }
+        if (dest == 0 || dest == code) assembler(source, mid, dest, d[14].toInt())
         change()
+    }
+
+    private fun assembler(source: Int, mid: Int, dest: Int, total: Int) {
+        val cle = "$source-$mid"
+        if (cle in livres) return
+        val parts = garde.values.map { it.first }
+            .filter { it[1].toInt() == 0 && u(it, 9) == source && u(it, 11) == mid }
+            .distinctBy { it[13] }.sortedBy { it[13] }
+        if (parts.size != total) return
+        var octets = ByteArray(0)
+        parts.forEach { octets += it.copyOfRange(15, it.size) }
+        if (dest != 0) {
+            val k = secret(source) ?: return      // on réessaiera à l'arrivée de la clé
+            octets = try {
+                chiffre(Cipher.DECRYPT_MODE, k, octets.copyOfRange(0, 12), "$source-$dest-$mid",
+                    octets.copyOfRange(12, octets.size))
+            } catch (e: Exception) { return }
+        }
+        val message = String(octets)
+        livres.add(cle)
+        noter("${nom(source)} : $message", -1, if (dest == 0) 0 else source)
+        notifs.notify(numero++, notification("msg", "Message de ${nom(source)}", message))
+        if (dest == code) {
+            garde.values.removeAll { it.first[1].toInt() == 0 && u(it.first, 9) == source && u(it.first, 11) == mid }
+            val accuse = paquet(2, source, ByteBuffer.allocate(2).putShort(mid.toShort()).array())
+            garder(accuse)
+            diffuser(accuse)
+        }
     }
 
     private val recepteur = object : ScanCallback() {
