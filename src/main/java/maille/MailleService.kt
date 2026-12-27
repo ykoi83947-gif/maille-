@@ -117,8 +117,10 @@ class MailleService : Service() {
             if (!vus.add(id)) return
             val octets = ByteArray(buf.remaining()).also { buf.get(it) }
             val texte = String(octets)
-            if (type == 1) {
+                        if (type == 1) {
                 contacts[source] = texte to SystemClock.elapsedRealtime()
+                prefs.edit().putString("c$source", texte).apply()
+                
                 affichage?.invoke()
             } else if (dest == 0 || dest == code) {
                 note("${nom(source)} : $texte")
