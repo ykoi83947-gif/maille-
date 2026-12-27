@@ -50,16 +50,20 @@ class MainActivity : Activity() {
             }.show()
     }
 
-    private fun choisir() {
+        private fun choisir() {
         val s = MailleService.instance ?: return
-        val codes = listOf(0) + s.contacts.keys
-        val noms = codes.map { if (it == 0) "Tous" else "${s.nom(it)} #%04X".format(it) }
-        AlertDialog.Builder(this).setTitle("Téléphones à proximité")
+        val connus = prefs.all.keys.filter { it.matches(Regex("c\\d+")) }.map { it.drop(1).toInt() }
+        val codes = listOf(0) + connus.sortedBy { if (it in s.contacts) 0 else 1 }
+        val noms = codes.map {
+            if (it == 0) "Tous"
+            else (if (it in s.contacts) "● " else "○ ") + "${s.nom(it)} #%04X".format(it)
+        }
+        AlertDialog.Builder(this).setTitle("Contacts")
             .setItems(noms.toTypedArray()) { _, i ->
                 dest = codes[i]
                 cible.text = "À : ${noms[i]}"
             }.show()
-    }
+     }
 
     private fun demarrer() {
         if (prefs.getString("pseudo", "")!!.isNotEmpty() &&
